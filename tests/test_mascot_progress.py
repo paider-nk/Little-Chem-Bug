@@ -25,7 +25,7 @@ class MascotProgressTests(unittest.TestCase):
     def test_batch_counts_completed_jobs_and_abnormal_exits(self):
         updates = []
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             inputs = [root / "first.gjf", root / "second.gjf"]
             for path in inputs:
                 path.touch()
