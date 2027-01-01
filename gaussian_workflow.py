@@ -8,6 +8,7 @@ import re
 import shutil
 import external_process as subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -58,35 +59,55 @@ def locate_multiwfn(explicit=None):
 
 
 def _prepared_input(source: Path, target: Path, cores: int, memory: int):
-    text = source.read_text(encoding="ascii", errors="strict")
+    try:
+        text = source.read_text(encoding="utf-8-sig", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise InputError(f"Gaussian 输入文件必须为纯 ASCII 文本：{source.name}") from exc
+    if not text.isascii():
+        raise InputError(f"Gaussian 输入文件包含非 ASCII 字符：{source.name}")
     lines = text.splitlines()
-    lines = [line for line in lines if not re.match(r"^\s*%(?:mem|nprocshared|chk)\s*=", line, re.I)]
+    # Only strip resource directives in the first link; preserve subsequent --Link1-- blocks.
+    first_end = next((i for i, line in enumerate(lines) if line.strip().casefold() == "--link1--"), len(lines))
+    head = [line for line in lines[:first_end]
+            if not re.match(r"^\s*%(?:mem|nprocshared|nproc|chk)\s*=", line, re.I)]
+    tail = lines[first_end:]
     name = re.sub(r"[^A-Za-z0-9_.-]", "_", source.stem)[:60] or "job"
-    lines = [f"%chk={name}.chk", f"%mem={memory}GB", f"%nprocshared={cores}", *lines]
+    lines = [f"%chk={name}.chk", f"%mem={memory}GB", f"%nprocshared={cores}", *head, *tail]
     # Gaussian requires a blank record after the geometry (and after later
     # optional sections). Preserve it when inserting resource directives.
     target.write_text("\n".join(lines).rstrip() + "\n\n", encoding="ascii", newline="\n")
 
 
 def _run_one(executable, source: Path, root: Path, cores, memory):
-    folder = root / source.stem
-    folder.mkdir(parents=True, exist_ok=True)
-    gjf, log = folder / (source.stem + ".gjf"), folder / (source.stem + ".log")
+    safe_stem = re.sub(r"[^A-Za-z0-9_.-]", "_", source.stem)[:40] or "job"
+    folder = Path(tempfile.mkdtemp(prefix=safe_stem + "-", dir=root))
+    gjf, log = folder / (safe_stem + ".gjf"), folder / (safe_stem + ".log")
+    console = folder / "g16_console.log"
     _prepared_input(source, gjf, cores, memory)
     env = os.environ.copy()
     env["GAUSS_EXEDIR"] = str(Path(executable).parent)
     env["GAUSS_SCRDIR"] = str(folder)
     try:
-        with log.open("wb") as output:
+        with console.open("wb") as output:
             done = subprocess.run([executable, gjf.name, log.name], cwd=folder, env=env,
-                                   stdout=output, stderr=subprocess.STDOUT, check=False)
+                                   stdout=output, stderr=subprocess.STDOUT, check=False,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except OSError as exc:
         return {"input": str(source), "log": str(log), "status": "launch_error", "error": str(exc)}
     normal = False
     if log.exists():
-        normal = "Normal termination" in log.read_text(encoding="utf-8", errors="replace")
+        text = log.read_text(encoding="utf-8", errors="replace")
+        normal = done.returncode == 0 and bool(re.search(r"Normal termination[^\n]*\s*\Z", text))
     return {"input": str(source), "log": str(log), "return_code": done.returncode,
             "status": "normal" if normal else "incomplete", "normal_termination": normal}
+
+
+def _run_job_safe(runner, exe, source: Path, root: Path, cores: int, memory: int):
+    try:
+        return runner(exe, source, root, cores, memory)
+    except (InputError, OSError, UnicodeError) as exc:
+        return {"input": str(source), "log": "", "status": "error",
+                "normal_termination": False, "error": str(exc)}
 
 
 def run_jobs(inputs, output, *, gaussian=None, orca=None, cores=4, memory=4, slots=1, on_progress=None):
@@ -108,7 +129,7 @@ def run_jobs(inputs, output, *, gaussian=None, orca=None, cores=4, memory=4, slo
     if on_progress is not None:
         on_progress(0, len(paths), 0)
     with ThreadPoolExecutor(max_workers=min(slots, len(paths))) as pool:
-        futures = [pool.submit(runner, exe, p, root, cores, memory) for runner, exe, p in jobs]
+        futures = [pool.submit(_run_job_safe, runner, exe, p, root, cores, memory) for runner, exe, p in jobs]
         for future in as_completed(futures):
             result = future.result()
             results.append(result)
@@ -126,19 +147,24 @@ def to_fchk(checkpoint, output=None, *, formchk=None, gaussian=None):
         raise InputError("请提供已存在的 Gaussian .chk 检查点文件。")
     target = Path(output).resolve() if output else source.with_suffix(".fchk")
     exe = locate_formchk(formchk, gaussian)
-    result = subprocess.run([exe, str(source), str(target)], capture_output=True, text=True, check=False)
+    if source.parent == target.parent and source.name.isascii() and target.name.isascii():
+        args, cwd = [exe, source.name, target.name], source.parent
+    else:
+        args, cwd = [exe, str(source), str(target)], None
+    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=False,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode != 0 or not target.is_file():
         raise InputError("formchk 转换失败：" + (result.stderr or result.stdout or f"退出码 {result.returncode}"))
     return target
 
 
-def launch_multiwfn(source, *, multiwfn=None, formchk=None, gaussian=None):
+def launch_multiwfn(source, *, multiwfn=None, formchk=None, gaussian=None, orca=None):
     path = Path(source).resolve()
     if not path.is_file():
         raise InputError(f"文件不存在：{path}")
     if path.suffix.lower() == ".gbw":
         from orca_support import gbw_to_molden
-        path = gbw_to_molden(path)
+        path = gbw_to_molden(path, orca=orca)
     if path.suffix.lower() == ".chk":
         path = to_fchk(path, formchk=formchk, gaussian=gaussian)
     exe = locate_multiwfn(multiwfn)
@@ -147,7 +173,7 @@ def launch_multiwfn(source, *, multiwfn=None, formchk=None, gaussian=None):
     return subprocess.run([exe, str(path)], cwd=path.parent, env=env, check=False).returncode
 
 
-def run_multiwfn_analysis(source, analysis, output=None, *, multiwfn=None, formchk=None, gaussian=None, on_stage=None):
+def run_multiwfn_analysis(source, analysis, output=None, *, multiwfn=None, formchk=None, gaussian=None, orca=None, on_stage=None):
     """Run a supported non-interactive Multiwfn analysis and save its transcript."""
     path = Path(source).resolve()
     if not path.is_file() or path.suffix.lower() not in (".chk", ".fchk", ".fch", ".gbw", ".molden", ".input"):
@@ -155,7 +181,7 @@ def run_multiwfn_analysis(source, analysis, output=None, *, multiwfn=None, formc
     stage = on_stage if on_stage is not None else lambda _: None
     if path.suffix.lower() == ".gbw":
         from orca_support import gbw_to_molden
-        path = gbw_to_molden(path)
+        path = gbw_to_molden(path, orca=orca)
     if path.suffix.lower() == ".chk":
         stage("转换 .chk 为 .fchk")
         path = to_fchk(path, formchk=formchk, gaussian=gaussian)
@@ -261,6 +287,7 @@ def cli(argv=None):
     mw_analyze.add_argument("--multiwfn", help="Multiwfn.exe 路径")
     mw_analyze.add_argument("--formchk", help="formchk.exe 路径")
     mw_analyze.add_argument("--gaussian", help="用于从 Gaussian 目录定位 formchk.exe")
+    mw_analyze.add_argument("--orca", help="用于从 ORCA 目录定位 orca_2mkl.exe")
 
     args = parser.parse_args(argv)
     try:
@@ -311,7 +338,7 @@ def cli(argv=None):
             return 0
         if args.command == "multiwfn-analyze":
             print(json.dumps(run_multiwfn_analysis(args.wavefunction, args.analysis, args.output,
-                          multiwfn=args.multiwfn, formchk=args.formchk, gaussian=args.gaussian),
+                          multiwfn=args.multiwfn, formchk=args.formchk, gaussian=args.gaussian, orca=args.orca),
                           ensure_ascii=False, indent=2))
             return 0
     except (InputError, OSError, ValueError) as exc:
@@ -321,4 +348,9 @@ def cli(argv=None):
 
 
 if __name__ == "__main__":
+    try:
+        from tool_setup import ToolSettings
+        ToolSettings()
+    except Exception:
+        pass
     raise SystemExit(cli())

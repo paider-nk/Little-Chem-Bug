@@ -45,7 +45,7 @@ def data_dir():
 def read_settings():
     try:
         raw = json.loads((data_dir() / 'tools.json').read_text(encoding='utf-8'))
-        return {key: raw[key] for key in TOOLS if isinstance(raw.get(key), str)}
+        return {key: raw[key].strip() for key in TOOLS if isinstance(raw.get(key), str) and raw[key].strip()}
     except (FileNotFoundError, json.JSONDecodeError, AttributeError):
         return {}
 
@@ -65,7 +65,12 @@ class ToolSettings:
                 os.environ.pop(key, None)
 
     def save(self, key, path):
-        updated = {**self.paths, key: str(path)}
+        value = str(path).strip() if path is not None else ''
+        updated = dict(self.paths)
+        if value:
+            updated[key] = value
+        else:
+            updated.pop(key, None)
         folder = data_dir()
         folder.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder, delete=False) as stream:

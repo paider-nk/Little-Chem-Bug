@@ -346,7 +346,8 @@ class WorkflowApp:
             messagebox.showwarning("需要结果文件", "请选择计算日志、波函数或结构文件。")
             return
         executable = self.vmd_exe.get().strip() or None
-        self._submit("VMD 可视化", lambda stage: open_vmd(source, vmd=executable))
+        orca = self.orca.get().strip() or None
+        self._submit("VMD 可视化", lambda stage: open_vmd(source, vmd=executable, orca=orca))
 
     def _save_text(self):
         path = filedialog.asksaveasfilename(defaultextension=".txt", filetypes=[("Text file", "*.txt")])
@@ -517,10 +518,18 @@ class WorkflowApp:
             messagebox.showwarning("需要波函数", "请选择 Gaussian 或 ORCA 波函数。")
             return
         output = self.esp_output.get().strip() or None
-        self._submit("Multiwfn ESP 分析", lambda stage: run_multiwfn_analysis(path, analysis, output, on_stage=stage))
+        gaussian = self.gaussian.get().strip() or None
+        orca = self.orca.get().strip() or None
+        self._submit("Multiwfn ESP 分析", lambda stage: run_multiwfn_analysis(
+            path, analysis, output, gaussian=gaussian, orca=orca, on_stage=stage))
 
 
 def main():
+    try:
+        from tool_setup import ToolSettings
+        ToolSettings()
+    except Exception:
+        pass
     configure_tk_paths()
     root = tk.Tk()
     WorkflowApp(root)

@@ -44,7 +44,7 @@ def write_xyz_from_log(source, output=None):
     return target
 
 
-def prepare_vmd_input(source, output=None):
+def prepare_vmd_input(source, output=None, *, orca=None):
     path = Path(source).resolve()
     if not path.is_file():
         raise InputError(f'文件不存在：{path}')
@@ -53,7 +53,7 @@ def prepare_vmd_input(source, output=None):
         return write_xyz_from_log(path, output), 'xyz'
     if suffix == '.gbw':
         from orca_support import gbw_to_molden
-        return gbw_to_molden(path), 'molden'
+        return gbw_to_molden(path, orca=orca), 'molden'
     formats = {'.xyz':'xyz', '.pdb':'pdb', '.cube':'cube', '.cub':'cube', '.molden':'molden'}
     if path.name.lower().endswith('.molden.input'):
         return path, 'molden'
@@ -64,18 +64,26 @@ def prepare_vmd_input(source, output=None):
 
 def vmd_environment(executable):
     env = os.environ.copy()
+    # Never leak Python's own TCL_LIBRARY/TK_LIBRARY into VMD's embedded Tcl runtime.
+    env.pop('TCL_LIBRARY', None)
+    env.pop('TK_LIBRARY', None)
     bindir = Path(executable).parent
     for root in (bindir, bindir.parent):
         if (root/'scripts/vmd/vmdinit.tcl').is_file():
-            env.update(VMDDIR=str(root), TCL_LIBRARY=str(root/'scripts/tcl8.6'), TK_LIBRARY=str(root/'scripts/tk8.6'))
+            env['VMDDIR'] = str(root)
+            scripts = root / 'scripts'
+            for var, prefix in (('TCL_LIBRARY', 'tcl'), ('TK_LIBRARY', 'tk')):
+                matches = sorted(p for p in scripts.glob(f'{prefix}[0-9]*') if p.is_dir())
+                if matches:
+                    env[var] = str(matches[-1])
             break
     env['PATH'] = str(bindir) + os.pathsep + env.get('PATH','')
     return env
 
 
-def open_vmd(source, *, vmd=None, output=None, isovalue=0.01):
+def open_vmd(source, *, vmd=None, output=None, isovalue=0.01, orca=None):
     executable = locate_vmd(vmd)
-    path, kind = prepare_vmd_input(source, output)
+    path, kind = prepare_vmd_input(source, output, orca=orca)
     if kind == 'cube' and not (math.isfinite(isovalue) and isovalue > 0):
         raise InputError('等值面阈值必须是有限正数。')
     env = vmd_environment(executable)
@@ -89,10 +97,16 @@ def open_vmd(source, *, vmd=None, output=None, isovalue=0.01):
         proc = subprocess.Popen([executable, '-e', script.name], cwd=script.parent, env=env)
         deadline = time.monotonic()+120
         while not status.exists():
-            if proc.poll() is not None or time.monotonic() > deadline:
+            if proc.poll() is not None:
                 raise InputError('VMD 未确认加载结果。请检查 VMD 窗口和脚本、插件安装目录。')
+            if time.monotonic() > deadline:
+                proc.kill()
+                proc.wait()
+                raise InputError('VMD 加载超时。请检查 VMD 窗口和脚本、插件安装目录。')
             time.sleep(0.1)
-        code, detail = status.read_text(encoding='utf-8').strip().split(' ',1)
+        raw = status.read_text(encoding='utf-8', errors='replace').strip()
+        parts = raw.split(' ', 1)
+        code, detail = parts[0], (parts[1] if len(parts) > 1 else '')
         if code != '0':
-            raise InputError('VMD 无法显示此文件：'+detail)
+            raise InputError('VMD 无法显示此文件：' + (detail or raw))
     return {'opened': str(path), 'pid': proc.pid, 'atoms': int(detail.split()[0])}

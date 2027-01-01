@@ -240,33 +240,40 @@ def _validate_settings(s: Settings) -> None:
         limit = 1024 if label == "内存" else 256 if label == "CPU 核数" else 100
         if type(value) is not int or not 1 <= value <= limit:
             raise InputError(f"{label}必须是 1–{limit} 的整数。")
-    for label, token in (("方法", s.method), ("基组", s.basis)):
-        if not re.fullmatch(r"[A-Za-z0-9+*(),.\-]+", token):
-            raise InputError(f"{label}只能包含英文、数字及 + * ( ) , . -，且不能留空。")
-    if s.basis.casefold() in {"gen", "genecp", "chkbasis"}:
-        raise InputError("Gen / GenECP / ChkBasis 需要额外基组或检查点；本工具请填写完整内置基组名。")
-    if s.method.casefold() in {"oniom", "external", "read", "gen"}:
-        raise InputError("该计算方法需要额外输入段，本工具暂不支持。")
+    is_orca = s.engine == "orca"
+    token_pattern = r"[A-Za-z0-9+*(),.\-_]+" if is_orca else r"[A-Za-z0-9+*(),.\-]+"
+    if not re.fullmatch(token_pattern, s.method):
+        raise InputError("方法只能包含英文、数字及允许的符号，且不能留空。")
+    if s.basis or not is_orca:
+        if not re.fullmatch(token_pattern, s.basis):
+            raise InputError("基组只能包含英文、数字及允许的符号" + ("。" if is_orca else "，且不能留空。"))
+    if not is_orca:
+        if s.basis.casefold() in {"gen", "genecp", "chkbasis"}:
+            raise InputError("Gen / GenECP / ChkBasis 需要额外基组或检查点；本工具请填写完整内置基组名。")
+        if s.method.casefold() in {"oniom", "external", "read", "gen"}:
+            raise InputError("该计算方法需要额外输入段，本工具暂不支持。")
     if s.job not in ("optfreq", "opt", "sp", "freq"):
         raise InputError("未知的计算任务。")
     if not re.fullmatch(r"[A-Za-z0-9_\-]{1,80}", s.checkpoint):
         raise InputError("检查点名称请使用 1–80 位英文字母、数字、下划线或连字符（不含扩展名）。")
     if not s.title.strip() or not s.title.isascii() or any(ord(c) < 32 or ord(c) == 127 for c in s.title):
-        raise InputError("Gaussian 标题请输入单行可打印英文或数字。")
+        raise InputError("标题请输入单行可打印英文或数字。")
     if len(s.title) > 200:
         raise InputError("标题不能超过 200 字符。")
     if s.extra_keywords and (not s.extra_keywords.isascii() or
                             any(ord(c) < 32 or ord(c) == 127 for c in s.extra_keywords)):
         raise InputError("附加关键词必须是单行 ASCII 文本。")
-    if len(s.extra_keywords) > 1000 or any(c in s.extra_keywords for c in "#%/@!\\"):
+    forbidden_chars = "#%@!\\" if is_orca else "#%/@!\\"
+    if len(s.extra_keywords) > 1000 or any(c in s.extra_keywords for c in forbidden_chars):
         raise InputError("附加关键词过长或包含非法的路由分隔符。")
     # These keywords require extra input sections or conflict with the generated geometry.
-    prohibited = (r"\b(?:geom|guess|pseudo|pseudopotential|scrf|gen|genecp|chkbasis|"
-                  r"extrabasis|basis|connectivity|counterpoise|oniom|external|"
-                  r"modredundant|read|readfc|readopt|readfreeze|readanharm|"
-                  r"qst2|qst3|addredundant|cards|include)\b|@")
-    if re.search(prohibited, s.extra_keywords, re.I):
-        raise InputError("附加关键词含需要检查点、额外数据段或特殊几何的选项，当前版本不支持。")
+    if not is_orca:
+        prohibited = (r"\b(?:geom|guess|pseudo|pseudopotential|scrf|gen|genecp|chkbasis|"
+                      r"extrabasis|basis|connectivity|counterpoise|oniom|external|"
+                      r"modredundant|read|readfc|readopt|readfreeze|readanharm|"
+                      r"qst2|qst3|addredundant|cards|include)\b|@")
+        if re.search(prohibited, s.extra_keywords, re.I):
+            raise InputError("附加关键词含需要检查点、额外数据段或特殊几何的选项，当前版本不支持。")
     if s.charge is not None and type(s.charge) is not int:
         raise InputError("电荷必须是整数。")
     if s.multiplicity is not None and (type(s.multiplicity) is not int or s.multiplicity < 1):

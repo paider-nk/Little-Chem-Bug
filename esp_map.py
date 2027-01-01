@@ -2,6 +2,7 @@
 from pathlib import Path
 import math
 import os
+import re
 import shutil
 import external_process as subprocess
 import tempfile
@@ -19,12 +20,15 @@ from vmd_support import locate_vmd, vmd_environment
 
 def export_field(executable, wave, folder, field, grid, name):
     log = folder / (name + '.log')
-    with log.open('wb') as stream:
-        result = subprocess.run([executable, wave.name], cwd=folder,
-                                env=dict(os.environ, Multiwfnpath=str(Path(executable).parent)),
-                                input=f'5\n{field}\n{grid}\n2\n0\nq\n'.encode('ascii'),
-                                stdout=stream, stderr=subprocess.STDOUT,
-                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    try:
+        with log.open('wb') as stream:
+            result = subprocess.run([executable, wave.name], cwd=folder,
+                                    env=dict(os.environ, Multiwfnpath=str(Path(executable).parent)),
+                                    input=f'5\n{field}\n{grid}\n2\n0\nq\n'.encode('ascii'),
+                                    stdout=stream, stderr=subprocess.STDOUT, timeout=600,
+                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except subprocess.TimeoutExpired as exc:
+        raise InputError(f'Multiwfn 导出 {name} 超时（>600s），详见 {log}') from exc
     candidates = list(folder.glob('*' + name + '.cub'))
     if result.returncode or len(candidates) != 1:
         raise InputError(f'Multiwfn 未能导出 {name}，详见 {log}')
@@ -75,9 +79,16 @@ def run_scene(executable, folder, render):
             time.sleep(0.1)
     result = status.read_text(errors='replace').strip() if status.exists() else 'VMD 未完成加载或渲染'
     if not result.startswith('0 '):
+        if render and proc.poll() is None:
+            proc.kill()
+            proc.wait()
         raise InputError(f'{result}。详见 {folder / (status.stem + ".log")}')
     if render:
-        proc.wait(timeout=30)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
 
 def save_images(folder, limit, iso, legend):
@@ -116,7 +127,8 @@ def generate_esp(source, output=None, *, iso=0.001, limit=0.05, quality=2, legen
     executable, multi = locate_vmd(vmd), locate_multiwfn()
     parent = Path(output).resolve() if output else source.parent
     parent.mkdir(parents=True, exist_ok=True)
-    folder = Path(tempfile.mkdtemp(prefix=source.stem + '_ESP_', dir=parent))
+    safe_prefix = re.sub(r'[^A-Za-z0-9_.-]', '_', source.stem)[:40] or 'wave'
+    folder = Path(tempfile.mkdtemp(prefix=safe_prefix + '_ESP_', dir=parent))
     on_stage('准备波函数')
     # ASCII local filenames also work with legacy Fortran readers on Windows.
     wave = folder / ('wave' + suffix)
