@@ -16,7 +16,7 @@ if errorlevel 1 goto failed
 :check_tk
 ".venv\Scripts\python.exe" -c "import tkinter" >nul 2>nul
 if errorlevel 1 goto no_tk
-".venv\Scripts\python.exe" -c "import rdkit, numpy, matplotlib, scipy, ase, gemmi" >nul 2>nul
+".venv\Scripts\python.exe" -c "import rdkit, numpy, matplotlib, scipy, ase, gemmi, PIL" >nul 2>nul
 if not errorlevel 1 goto run
 echo Installing application dependencies. Internet access is required on first launch...
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt

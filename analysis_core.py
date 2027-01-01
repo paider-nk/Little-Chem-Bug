@@ -105,19 +105,25 @@ def _orca_orbitals(text):
     row_pattern = re.compile(r'[ \t]*(\d+)[ \t]+(' + FLOAT + r')[ \t]+(' + FLOAT + r')[ \t]+' + FLOAT + r'[ \t]*')
     result, rows, spin = {}, [], 'alpha'
     for line in text[headers[-1].end():].splitlines():
-        if not line.strip() or not line.strip().strip('-'):
+        stripped = line.strip()
+        if not stripped or not stripped.strip('-'):
             continue
-        if line.strip() == 'SPIN DOWN ORBITALS':
+        if stripped == 'SPIN DOWN ORBITALS':
             result[spin] = rows
             rows, spin = [], 'beta'
-        elif match := row_pattern.fullmatch(line):
+            continue
+        if stripped == 'SPIN UP ORBITALS' or stripped.startswith('*'):
+            continue
+        if stripped.split()[0] in ('NO', 'SPIN'):
+            continue
+        if match := row_pattern.fullmatch(line):
             index = int(match[1])
             if index != len(rows):
                 break
             rows.append((number(match[2]), number(match[3])))
         elif rows:
             break
-        elif not (line.strip(' -') == '' or line.split()[0] in ('NO', 'SPIN')):
+        else:
             break
     result[spin] = rows
     summaries = {}
@@ -161,26 +167,58 @@ def parse_orca(path, text):
     def last_table(title):
         matches = re.findall(title+r'\s*\n-+\n(.*?)(?:\n[ \t]*\n|\Z)', text, re.S)
         return matches[-1].splitlines() if matches else []
+    pt = Chem.GetPeriodicTable()
     for row in last_table(r'CARTESIAN COORDINATES \(ANGSTROEM\)'):
         tokens = row.split()
         if len(tokens)==4:
-            symbol = tokens[0].capitalize()
-            a.atoms.append(dict(index=len(a.atoms)+1, atomic_number=Chem.GetPeriodicTable().GetAtomicNumber(symbol), symbol=symbol, xyz=list(map(number,tokens[1:]))))
+            raw_sym = tokens[0].rstrip(':')
+            symbol = raw_sym.capitalize()
+            try:
+                atomic_number = pt.GetAtomicNumber(symbol)
+            except RuntimeError:
+                atomic_number = 0
+            a.atoms.append(dict(index=len(a.atoms)+1, atomic_number=atomic_number, symbol=symbol, xyz=list(map(number,tokens[1:]))))
     for row in last_table(r'MULLIKEN ATOMIC CHARGES(?: AND SPIN POPULATIONS)?'):
         cells = row.replace(':',' ').split()
         if cells and cells[0].isdigit() and len(cells) in (3,4):
             a.mulliken.append(dict(index=int(cells[0])+1,symbol=cells[1],charge=number(cells[2]),spin=number(cells[3]) if len(cells)==4 else None))
     a.orbitals = _orca_orbitals(text)
-    modes = re.findall(r'^\s*(\d+):\s+('+FLOAT+r')\s+cm\*\*-1',text,re.M)
-    first = re.findall(r'first frequency considered to be a vibration is (\d+)',text)
-    vib = [(int(i),number(v)) for i,v in modes if not first or int(i)>=int(first[-1]) or number(v)<0]
+    freq_start = text.rfind('VIBRATIONAL FREQUENCIES')
+    freq_section = text[freq_start:] if freq_start >= 0 else text
+    header_end = re.match(r'VIBRATIONAL FREQUENCIES[ \t]*\r?\n-+\r?\n', freq_section)
+    body_offset = header_end.end() if header_end else 23
+    next_section = re.search(r'\r?\n-{5,}\r?\n', freq_section[body_offset:])
+    if next_section:
+        freq_section = freq_section[:body_offset + next_section.start()]
+    modes = re.findall(r'^\s*(\d+):\s+('+FLOAT+r')\s+cm\*\*-1', freq_section, re.M)
+    first = re.findall(r'first frequency considered to be a vibration is (\d+)', freq_section)
+    if first:
+        cutoff = int(first[-1])
+        vib = [(int(i), number(v)) for i, v in modes if int(i) >= cutoff]
+    else:
+        vib = [(int(i), number(v)) for i, v in modes]
     a.frequencies_cm1 = [v for i,v in vib]
-    intensities = dict(re.findall(r'^\s*(\d+):\s+'+FLOAT+r'\s+'+FLOAT+r'\s+('+FLOAT+r')\s+'+FLOAT+r'\s+\(',text,re.M))
+    ir_start = text.rfind('IR SPECTRUM')
+    ir_section = text[ir_start:] if ir_start >= 0 else text
+    intensities = dict(re.findall(r'^\s*(\d+):\s+'+FLOAT+r'\s+'+FLOAT+r'\s+('+FLOAT+r')\s+'+FLOAT+r'\s+\(', ir_section, re.M))
     if vib and all(str(i) in intensities for i,v in vib):
         a.ir_intensities = [number(intensities[str(i)]) for i,v in vib]
     if any(v<0 for i,v in vib):
         a.warnings.append('振动分析含虚频，请核对最终结构。')
     return a
+
+
+def _is_internal_freq_route(route: str) -> bool:
+    low = route.casefold()
+    return "geom=allcheck" in low and ("guess=tcheck" in low or "genchk" in low)
+
+
+def _normalize_energy_kind(kind: str | None) -> str | None:
+    if not kind:
+        return kind
+    # Allow comparing compatible closed-shell (R...) and open-shell (U.../RO...)
+    # energies of the same method (e.g. homolytic bond dissociation AB -> A. + B.).
+    return re.sub(r"^(?:RO|R|U)(?=[A-Za-z])", "", kind)
 
 
 def parse_log(path: str | Path) -> Analysis:
@@ -192,14 +230,22 @@ def parse_log(path: str | Path) -> Analysis:
     a.normal = bool(re.search(r"Normal termination[^\n]*\s*\Z", text))
     if not a.normal:
         a.warnings.append("日志未以 Normal termination 结束；当前结果可能不完整，不能作为完成的计算。")
-    routes = re.findall(r"^\s*(#[^\n]*(?:\n(?!\s*-{5,})[^\n]*)*)\n\s*-{5,}", text, re.M)
+    routes = [" ".join(r.split()) for r in re.findall(r"^\s*(#[^\n]*(?:\n(?!\s*-{5,})[^\n]*)*)\n\s*-{5,}", text, re.M)]
     if routes:
-        a.route = " ".join(routes[-1].split())
+        selected = routes[-1]
+        if len(routes) >= 2 and _is_internal_freq_route(selected):
+            selected = routes[-2]
+        a.route = selected
     match = re.search(r"\b([A-Za-z0-9+*().-]+/[A-Za-z0-9+*(),.\-]+)", a.route)
     if match:
         a.method_basis = match[1].casefold()
     solvents = re.findall(r"\bsolvent\s*=\s*([A-Za-z0-9-]+)", a.route, re.I)
-    a.solvent = solvents[-1].casefold() if solvents else None
+    if solvents:
+        a.solvent = solvents[-1].casefold()
+    elif re.search(r"\bscrf\b(?!\s*=\s*check\b)", a.route, re.I):
+        a.solvent = "water"
+    else:
+        a.solvent = None
     charges = re.findall(r"Charge\s*=\s*(-?\d+)\s+Multiplicity\s*=\s*(\d+)", text)
     if charges:
         a.charge, a.multiplicity = map(int, charges[-1])
@@ -437,26 +483,29 @@ class Cube:
 
 
 def read_cube(path) -> Cube:
-    with Path(path).open(encoding="ascii", errors="strict") as stream:
-        comments = (stream.readline().rstrip(), stream.readline().rstrip())
-        row = stream.readline().split()
-        natoms = int(row[0])
-        if natoms < 0 or len(row) > 4 and int(row[4]) != 1:
-            raise InputError("只支持单标量 cube；请每个轨道单独导出，不使用多轨道 cube。")
-        origin = np.array([number(v) for v in row[1:4]])
-        counts, axes = [], []
-        for _ in range(3):
+    try:
+        with Path(path).open(encoding="utf-8", errors="replace") as stream:
+            comments = (stream.readline().rstrip(), stream.readline().rstrip())
             row = stream.readline().split()
-            counts.append(int(row[0]))
-            axes.append([number(v) for v in row[1:4]])
-        if any(n <= 0 for n in counts) or math.prod(counts) > 30_000_000:
-            raise InputError("cube 必须使用 Bohr 单位的正网格数，且最多 3000 万网格点。")
-        atoms = np.array([[number(v) for v in stream.readline().split()[:5]] for _ in range(natoms)]).reshape((-1, 5))
-        # Fortran output may use D exponents.
-        values = np.fromstring(stream.read().replace("D", "E").replace("d", "e"), sep=" ")
-        if len(values) != math.prod(counts) or not np.isfinite(values).all():
-            raise InputError("cube 数值数量或有效性不符合网格头。")
-        return Cube(origin, np.array(axes), atoms, values.reshape(counts), comments)
+            natoms = int(row[0])
+            if natoms < 0 or len(row) > 4 and int(row[4]) != 1:
+                raise InputError("只支持单标量 cube；请每个轨道单独导出，不使用多轨道 cube。")
+            origin = np.array([number(v) for v in row[1:4]])
+            counts, axes = [], []
+            for _ in range(3):
+                row = stream.readline().split()
+                counts.append(int(row[0]))
+                axes.append([number(v) for v in row[1:4]])
+            if any(n <= 0 for n in counts) or math.prod(counts) > 30_000_000:
+                raise InputError("cube 必须使用 Bohr 单位的正网格数，且最多 3000 万网格点。")
+            atoms = np.array([[number(v) for v in stream.readline().split()[:5]] for _ in range(natoms)]).reshape((-1, 5))
+            # Fortran output may use D exponents.
+            values = np.fromstring(stream.read().replace("D", "E").replace("d", "e"), sep=" ")
+    except (IndexError, ValueError) as exc:
+        raise InputError(f"无法解析 cube 网格头或原子坐标：{path}") from exc
+    if len(values) != math.prod(counts) or not np.isfinite(values).all():
+        raise InputError("cube 数值数量或有效性不符合网格头。")
+    return Cube(origin, np.array(axes), atoms, values.reshape(counts), comments)
 
 
 def write_cube(cube: Cube, path):
@@ -477,13 +526,30 @@ def matching_grid(left: Cube, right: Cube):
         raise InputError("cube 网格原点、步长或点数不一致。需用共同网格、同一坐标系重新生成，不能直接相减。")
 
 
+def _atoms_match_partition(ab_atoms, frag_atoms, atol=1e-5):
+    ab_real = [(int(r[0]), np.asarray(r[2:5], dtype=float)) for r in ab_atoms if r[0] > 0]
+    frag_real = [(int(r[0]), np.asarray(r[2:5], dtype=float)) for r in frag_atoms if r[0] > 0]
+    if len(ab_real) != len(frag_real):
+        return False
+    used = [False] * len(frag_real)
+    for z_ab, xyz_ab in ab_real:
+        matched = False
+        for idx, (z_f, xyz_f) in enumerate(frag_real):
+            if not used[idx] and z_f == z_ab and np.allclose(xyz_ab, xyz_f, atol=atol, rtol=0):
+                used[idx] = True
+                matched = True
+                break
+        if not matched:
+            return False
+    return True
+
+
 def difference_density(ab_path, a_path, b_path, output):
     ab, a, b = (read_cube(p) for p in (ab_path, a_path, b_path))
     matching_grid(ab, a)
     matching_grid(ab, b)
     # Fragment geometries must partition the complex at the same fixed positions.
-    real = lambda c: sorted((int(r[0]), *np.round(r[2:5], 5)) for r in c.atoms if r[0] > 0)
-    if real(ab) != sorted(real(a) + real(b)):
+    if not _atoms_match_partition(ab.atoms, [*a.atoms, *b.atoms]):
         raise InputError("片段 A / B 的真实原子及坐标必须恰好组成 AB；不接受单独优化或平移后的片段密度。")
     delta = Cube(ab.origin, ab.axes, ab.atoms, ab.values - a.values - b.values,
                  ("Delta rho = rho(AB) - rho(A) - rho(B)", "Positive: electron accumulation; e/bohr^3"))
@@ -503,7 +569,8 @@ def energy_difference(ab: Analysis, fragments: list[Analysis], *, free_energy=Fa
     attribute = "free_energy_hartree" if free_energy else "energy_hartree"
     if not all(r.normal and getattr(r, attribute) is not None for r in all_results):
         raise InputError("必须提供正常结束且含所选能量的全部日志。自由能需要频率热化学数据。")
-    if not ab.method_basis or any(r.method_basis != ab.method_basis or r.energy_kind != ab.energy_kind or r.solvent != ab.solvent for r in fragments):
+    ab_kind = _normalize_energy_kind(ab.energy_kind)
+    if not ab.method_basis or any(r.method_basis != ab.method_basis or _normalize_energy_kind(r.energy_kind) != ab_kind or r.solvent != ab.solvent for r in fragments):
         raise InputError("方法 / 基组、能量类型或溶剂不一致（或无法识别），不能直接比较。")
     if not ab.atoms or sorted(a["atomic_number"] for a in ab.atoms) != sorted(a["atomic_number"] for r in fragments for a in r.atoms):
         raise InputError("AB 与各片段的元素组成不守恒。")

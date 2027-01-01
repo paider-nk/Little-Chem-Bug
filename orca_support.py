@@ -39,7 +39,8 @@ def render(result, s):
     if not re.fullmatch(r'[A-Za-z0-9 ()+*.,/\-]*', extra):
         raise InputError('请使用 ORCA 的 ! 行关键词，例如 TightSCF CPCM(Water)。')
     job = {'opt':'Opt','freq':'Freq','optfreq':'Opt Freq','sp':'SP'}[s.job]
-    lines = [f'# {s.title}',f'! {method} {basis} {job} {extra}'.rstrip(),resources(s.processors,s.memory_gb)]
+    bang = ' '.join(part for part in (method, basis, job, extra) if part)
+    lines = [f'# {s.title}', f'! {bang}', resources(s.processors, s.memory_gb)]
     constraints = []
     for tail in sections[3:]:
         for line in tail.splitlines():
@@ -65,11 +66,12 @@ def run_one(executable, source, root, cores, memory):
         re.search(r'(?im)^\s*(?:\*\s+xyzfile|%\s*(?:moinp|base|include|coords)|\$new_job|\$compound)|\bmoread\b', text)):
         raise InputError('批处理需要内嵌 * xyz 坐标的独立 ORCA 输入文件。')
     text = re.sub(r'(?ims)^\s*%pal\b.*?\bend\b', '', text)
-    text = re.sub(r'(?im)^\s*%maxcore\s+\d+\s*$', '', text)
+    text = re.sub(r'(?im)^\s*%maxcore\s+\d+\s*(?:#.*)?$', '', text)
     text = re.sub(r'(?im)^([ \t]*!.*)$', lambda m: re.sub(r'\bPAL\d+\b','',m[0],flags=re.I), text)
     inp.write_text(resources(cores,memory)+'\n'+text, encoding='utf-8')
     with out.open('wb') as stream:
-        done = subprocess.run([executable, inp.name], cwd=folder, stdout=stream, stderr=subprocess.STDOUT)
+        done = subprocess.run([executable, inp.name], cwd=folder, stdout=stream, stderr=subprocess.STDOUT,
+                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     normal = done.returncode == 0 and 'ORCA TERMINATED NORMALLY' in out.read_text(errors='replace')[-3000:]
     return dict(input=str(source), log=str(out), return_code=done.returncode, normal_termination=normal, status='normal' if normal else 'incomplete')
 

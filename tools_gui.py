@@ -75,10 +75,15 @@ class ToolsPage(ttk.Frame):
         self.status.set(f'已连接 {TOOLS[key][0]}' if path else '已清除手动设置。')
         self.refresh()
 
+    @staticmethod
+    def _probe_molsimplify(path):
+        env = {k: v for k, v in os.environ.items() if k not in ('PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV')}
+        checked_run([path, '-I', '-c', PROBE_MOLSIMPLIFY], env=env)
+
     def use(self, key, path):
         if key == 'MOLSIMPLIFY_PYTHON':
             def probe(_):
-                checked_run([path, '-c', PROBE_MOLSIMPLIFY])
+                self._probe_molsimplify(path)
                 return path
             self.start(key, probe)
         else:
@@ -102,11 +107,11 @@ class ToolsPage(ttk.Frame):
         if folder:
             self.start(key, lambda _: self.find_and_probe(folder, key))
 
-    @staticmethod
-    def find_and_probe(folder, key):
+    @classmethod
+    def find_and_probe(cls, folder, key):
         path = find_in_folder(folder, key)
         if key == 'MOLSIMPLIFY_PYTHON':
-            checked_run([path, '-c', PROBE_MOLSIMPLIFY])
+            cls._probe_molsimplify(path)
         return path
 
     def official(self):

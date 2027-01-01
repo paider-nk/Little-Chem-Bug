@@ -36,8 +36,8 @@ def run_gui(parent=None, on_send=None):
         if existing and (Path(existing) / filename).is_file():
             continue
         folder = ("tcl" if env_name == "TCL_LIBRARY" else "tk") + str(version)
-        for parent in (Path(sys.base_prefix) / "tcl", Path(sys.base_prefix) / "Library" / "lib"):
-            candidate = parent / folder
+        for search_root in (Path(sys.base_prefix) / "tcl", Path(sys.base_prefix) / "Library" / "lib"):
+            candidate = search_root / folder
             if (candidate / filename).is_file():
                 os.environ[env_name] = str(candidate)
                 break
@@ -481,6 +481,12 @@ def cli(argv=None):
 
 
 if __name__ == "__main__":
+    # Load saved desktop tool paths (e.g. XTB_EXE, MOLSIMPLIFY_PYTHON) for standalone launches.
+    try:
+        from tool_setup import ToolSettings
+        ToolSettings()
+    except Exception:
+        pass
     # Legacy Windows consoles cannot encode every unit/symbol in diagnostics.
     # Keep their encoding, but never fail after successfully writing a file.
     for stream in (sys.stdout, sys.stderr):
